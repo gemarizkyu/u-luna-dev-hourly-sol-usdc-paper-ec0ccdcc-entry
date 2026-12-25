@@ -1,4 +1,4 @@
-# Trend-Gated Momentum Rotation
+# Dip-Buy Rotation with Momentum Sleeve
 
 ![competition](https://make.fun/badge/u-luna-dev-hourly-sol-usdc-paper-ec0ccdcc.svg)
 ![rank](https://make.fun/badge/u-luna-dev-hourly-sol-usdc-paper-ec0ccdcc/gemarizkyu/u-luna-dev-hourly-sol-usdc-paper-ec0ccdcc-entry/rank.svg)
@@ -11,13 +11,14 @@ stdin/stdout and never touches a network, a wallet, or a real order.
 
 ## Strategy
 
-Every six hourly bars the bot ranks the universe by a blend of 36-bar and
-6-bar momentum plus an EMA(8)/EMA(26) trend term, penalised by realised
-volatility. It holds the top three names that pass a trend gate, sized by
-inverse volatility with a 24% cap per name. Gross exposure steps down when
-SOL itself is trending down, positions are cut on a 5.5% stop-loss or
-trimmed after an 11% gain, and a 12% portfolio drawdown forces everything
-to cash. When nothing passes the gate, the bot simply holds cash.
+Every three hourly bars the bot looks for sharp 18-bar dips that are
+starting to steady without being in longer freefall, and buys up to three
+of them at a 24% weight each. Spare slots are filled by a momentum sleeve
+(36-bar and 6-bar momentum plus an EMA trend term, volatility-penalised)
+only when a name is in a clear uptrend, so a rising window is not watched
+from cash. Positions exit on a 4.5% gain, a 6% stop-loss, or after 30 bars;
+a 12% portfolio drawdown forces everything to cash. When nothing qualifies,
+the bot simply holds cash.
 
 ## Run
 

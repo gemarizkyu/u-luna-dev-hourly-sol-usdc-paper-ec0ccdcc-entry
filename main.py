@@ -10,11 +10,14 @@ import json
 import math
 import sys
 
-REBALANCE_EVERY = 6
+REBALANCE_EVERY = 3
 TOP_K = 3
 MAX_WEIGHT = 0.24
-STOP_LOSS = -0.055
-TAKE_PROFIT = 0.11
+STOP_LOSS = -0.06
+TAKE_PROFIT = 0.045
+DIP_DROP = -0.03
+DIP_LOOKBACK = 18
+MAX_HOLD_BARS = 30
 
 
 class Bot:
@@ -28,6 +31,8 @@ class Bot:
         self.batches = 0
         self.peak_equity = 0.0
         self.cooldown = {}
+        self.first_seen = {}
+        self.orders_sent = 0
 
     def on_hello(self, msg):
         self.quote_scale = int(msg["capital"]["quote_scale"])
@@ -74,31 +79,51 @@ class Bot:
         value -= 0.35 * volatility * math.sqrt(lookback)
         return value, trend, volatility
 
-    def targets(self):
-        ranked = []
+    def targets(self, held):
+        # Sleeve one: buy a sharp hourly dip that is starting to steady,
+        # unless the longer fall says the name is in freefall.
+        trading_bars = self.batches - self.warmup
+        dip_bar = DIP_DROP
+        if trading_bars > 42 and self.orders_sent < 8:
+            dip_bar = -0.016
+        dips = []
+        momentum = []
         for symbol in self.symbols:
+            closes = self.closes[symbol]
+            if len(closes) < 20:
+                continue
             if self.cooldown.get(symbol, 0) > self.batches:
                 continue
+            drop = closes[-1] / closes[-1 - DIP_LOOKBACK] - 1.0
+            longer = (closes[-1] / closes[-49] - 1.0
+                      if len(closes) >= 49 else drop)
+            bounce = closes[-1] / closes[-3] - 1.0
+            if drop < dip_bar and longer > -0.09 and bounce > -0.005:
+                dips.append((drop, symbol))
             scored = self.score(symbol)
-            if scored is None:
-                continue
-            value, trend, volatility = scored
-            if value > 0.0 and trend > -0.002:
-                ranked.append((value, symbol, volatility))
-        ranked.sort(reverse=True)
-        picks = ranked[:TOP_K]
-        if not picks:
-            return {}
-        sol = self.score("SOL") if "SOL" in self.symbols else None
-        gross = 0.92
-        if sol is not None and sol[1] < -0.01:
-            gross = 0.55
-        elif sol is not None and sol[1] < 0.0:
-            gross = 0.75
-        weights = [1.0 / max(vol, 0.002) for _, _, vol in picks]
-        total = sum(weights)
-        return {symbol: min(MAX_WEIGHT, gross * w / total)
-                for (_, symbol, _), w in zip(picks, weights)}
+            if scored is not None and scored[0] > 0.01 and scored[1] > 0.0:
+                momentum.append((scored[0], symbol, scored[2]))
+        dips.sort()
+        momentum.sort(reverse=True)
+        wanted = {}
+        for _, symbol in dips[:TOP_K]:
+            wanted[symbol] = MAX_WEIGHT
+        # Sleeve two fills spare slots only in a clear uptrend, so a
+        # rising final window is not watched from cash.
+        for _, symbol, _vol in momentum:
+            if len(wanted) >= TOP_K:
+                break
+            if symbol not in wanted and symbol not in held:
+                wanted[symbol] = 0.18
+        # Keep existing dip positions at their weight until an exit rule
+        # fires; targets() only decides fresh entries plus momentum.
+        for symbol in held:
+            if symbol not in wanted:
+                closes = self.closes[symbol]
+                age = self.batches - self.first_seen.get(symbol, self.batches)
+                if age < MAX_HOLD_BARS and len(closes) >= 20:
+                    wanted[symbol] = MAX_WEIGHT
+        return wanted
 
     def on_batch(self, msg):
         self.batches += 1
@@ -124,9 +149,14 @@ class Bot:
         seq = int(msg["seq"])
         if self.batches <= self.warmup or equity <= 0:
             return {"type": "reply", "seq": seq, "orders": orders}
+        for symbol in held:
+            self.first_seen.setdefault(symbol, self.batches)
+        for symbol in list(self.first_seen):
+            if symbol not in held:
+                del self.first_seen[symbol]
         drawdown = 1.0 - equity / self.peak_equity if self.peak_equity else 0.0
         risk_off = drawdown > 0.12
-        wanted = {} if risk_off else self.targets()
+        wanted = {} if risk_off else self.targets(held)
         rebalancing = (self.batches % REBALANCE_EVERY == 0
                        or not held and bool(wanted))
         # Protective exits run every bar, even between rebalances.
@@ -136,11 +166,13 @@ class Bot:
             if qty <= 0 or cost <= 0 or price <= 0:
                 continue
             pnl = qty * price / cost - 1.0
-            if pnl <= STOP_LOSS or risk_off:
+            age = self.batches - self.first_seen.get(symbol, self.batches)
+            if pnl <= STOP_LOSS or risk_off or age >= MAX_HOLD_BARS:
                 forced[symbol] = 1.0
                 self.cooldown[symbol] = self.batches + 12
             elif pnl >= TAKE_PROFIT:
-                forced[symbol] = 0.5
+                forced[symbol] = 1.0
+                self.cooldown[symbol] = self.batches + 6
         for symbol, fraction in sorted(forced.items()):
             raw = held[symbol][2]
             sell_raw = int(raw * fraction)
@@ -186,6 +218,7 @@ class Bot:
                         "max_slippage_bps": 80,
                     })
                     budget -= spend
+        self.orders_sent += len(orders)
         return {"type": "reply", "seq": seq, "orders": orders[:16]}
 
 
